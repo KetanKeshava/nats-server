@@ -14614,6 +14614,63 @@ func TestLeafNodeAccountLeafListReleasesClosedConnections(t *testing.T) {
 	}
 }
 
+func TestLeafNodeSolicitedAccountNameTagRace(t *testing.T) {
+	o := DefaultOptions()
+	o.LeafNode.Host = "127.0.0.1"
+	o.LeafNode.Port = -1
+	hub := RunServer(o)
+	defer hub.Shutdown()
+
+	u := &url.URL{Scheme: "nats", Host: fmt.Sprintf("127.0.0.1:%d", o.LeafNode.Port)}
+	lo := DefaultOptions()
+	lo.Cluster.Name = "LN"
+	lo.LeafNode.ReconnectInterval = 10 * time.Millisecond
+	lo.LeafNode.Remotes = []*RemoteLeafOpts{{URLs: []*url.URL{u}}}
+	leaf := RunServer(lo)
+	defer leaf.Shutdown()
+	checkLeafNodeConnected(t, leaf)
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	done := make(chan struct{})
+	defer close(done)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		acc := leaf.globalAccount()
+		for i := 0; ; i++ {
+			select {
+			case <-done:
+				return
+			default:
+				acc.mu.Lock()
+				acc.nameTag = fmt.Sprintf("tag-%d", i)
+				acc.mu.Unlock()
+			}
+		}
+	}()
+
+	// Every reconnect logs the account's trace label.
+	var last *client
+	for i := 0; i < 5; i++ {
+		checkFor(t, 5*time.Second, 5*time.Millisecond, func() error {
+			leaf.mu.RLock()
+			defer leaf.mu.RUnlock()
+			for _, c := range leaf.leafs {
+				if c != last {
+					last = c
+					return nil
+				}
+			}
+			return fmt.Errorf("leafnode did not reconnect")
+		})
+		last.mu.Lock()
+		last.nc.Close()
+		last.mu.Unlock()
+	}
+	checkLeafNodeConnected(t, leaf)
+}
+
 func TestLeafNodeWSLeafzReportsWebsocket(t *testing.T) {
 	check := func(t *testing.T, s *Server, want bool) {
 		t.Helper()
